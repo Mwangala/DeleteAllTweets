@@ -17,12 +17,16 @@ const SELECTORS = {
 };
 
 const DELAY_TIMES = {
-  SHORT: 400,
-  LONG: 2500,
+  SHORT: 500,
+  BETWEEN_MIN: 4000,              // random wait between deletions: 4–7 s
+  BETWEEN_MAX: 7000,
   SCROLL: 3000,
-  RATE_LIMIT: 5 * 60 * 1000   // 5 min backoff
+  BACKOFF_START: 15 * 60 * 1000,  // first rate-limit pause: 15 min
+  BACKOFF_MAX: 60 * 60 * 1000,    // longest pause: 60 min
+  BATCH_PAUSE: 15 * 60 * 1000     // planned pause after each batch
 };
 
+const BATCH_SIZE = 150;             // take a break after this many deletions
 const KEEP_IF_RETWEETS_OVER = 20;   // keep your tweets with MORE than this many reposts
 const KEEP_MY_RETWEETS = false;     // true = also keep your retweets of popular tweets
 const DRY_RUN = false;              // true = only log what would happen, delete nothing
@@ -31,10 +35,12 @@ const MAX_EMPTY_SCROLLS = 8;        // stop after this many scrolls with nothing
 const deleteAllTweets = async () => {
   const processedButtons = new Set();
   const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const randomDelay = () =>
+    delay(DELAY_TIMES.BETWEEN_MIN + Math.random() * (DELAY_TIMES.BETWEEN_MAX - DELAY_TIMES.BETWEEN_MIN));
   const closeMenu = () =>
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  const minutes = (ms) => Math.round(ms / 60000);
 
-  // Wait for an element to appear instead of assuming it's there
   const waitFor = async (selector, timeout = 2000) => {
     const start = Date.now();
     while (Date.now() - start < timeout) {
@@ -45,17 +51,28 @@ const deleteAllTweets = async () => {
     return null;
   };
 
-  // Read a tweet's repost count; returns 0 if it can't be found
+  const isRateLimited = () => {
+    const toast = document.querySelector(SELECTORS.TOAST);
+    return !!toast && /too many|rate|limit|wrong|try again/i.test(toast.textContent);
+  };
+
+  // Did the tweet actually go away? Wait up to 3 s for it to leave the page
+  const wasRemoved = async (tweet, button) => {
+    for (let i = 0; i < 30; i++) {
+      if (!tweet.isConnected) return true;
+      if (button.isConnected === false) return true;
+      if (isRateLimited()) return false;
+      await delay(100);
+    }
+    return !tweet.isConnected;
+  };
+
   const getRetweetCount = (tweet) => {
     const btn = tweet.querySelector(SELECTORS.RETWEET_BTN);
     if (!btn) return 0;
-
-    // Exact number from the accessibility label, e.g. "1234 reposts. Repost"
     const label = btn.getAttribute('aria-label') || '';
     const exact = label.match(/([\d,]+)\s+repost/i);
     if (exact) return parseInt(exact[1].replace(/,/g, ''), 10);
-
-    // Fallback: visible text, e.g. "1.2K"
     const m = btn.textContent.trim().match(/([\d.]+)\s*([KM]?)/i);
     if (!m) return 0;
     const n = parseFloat(m[1]);
@@ -69,11 +86,19 @@ const deleteAllTweets = async () => {
   let deleted = 0;
   let kept = 0;
   let emptyScrolls = 0;
+  let backoff = DELAY_TIMES.BACKOFF_START;
+
+  const handleRateLimit = async (button) => {
+    closeMenu();
+    processedButtons.delete(button);   // retry this tweet later
+    console.warn(`Too many requests — pausing ${minutes(backoff)} min (removed so far: ${deleted})`);
+    await delay(backoff);
+    backoff = Math.min(backoff * 2, DELAY_TIMES.BACKOFF_MAX);
+  };
 
   while (emptyScrolls < MAX_EMPTY_SCROLLS) {
     const deleteButtons = getDeleteButtons().filter(b => !processedButtons.has(b));
 
-    // Scroll to load more instead of quitting
     if (deleteButtons.length === 0) {
       window.scrollBy(0, 2000);
       await delay(DELAY_TIMES.SCROLL);
@@ -87,13 +112,12 @@ const deleteAllTweets = async () => {
         processedButtons.add(button);
 
         const tweet = button.closest(SELECTORS.TWEET);
-        if (!tweet) continue;
+        if (!tweet || !tweet.isConnected) continue;
 
         const isMyRetweet = !!tweet.querySelector(SELECTORS.UNRETWEET);
         const rtCount = getRetweetCount(tweet);
         const filterApplies = !isMyRetweet || KEEP_MY_RETWEETS;
 
-        // Skip popular tweets
         if (filterApplies && rtCount > KEEP_IF_RETWEETS_OVER) {
           kept++;
           console.log(`Keeping (${rtCount} reposts) — kept so far: ${kept}`);
@@ -111,40 +135,50 @@ const deleteAllTweets = async () => {
 
         const menuItems = Array.from(document.querySelectorAll(SELECTORS.MENU_ITEM));
         const deleteOption = menuItems.find(item => item.textContent.trim() === 'Delete');
+        let success = false;
+        let attempted = false;
 
         if (deleteOption) {
+          attempted = true;
           deleteOption.click();
           const confirm = await waitFor(SELECTORS.CONFIRM_SHEET_CONFIRM);
           if (confirm) {
             confirm.click();
-            deleted++;
-            console.log(`Deleted ${deleted}`);
+            success = await wasRemoved(tweet, button);
           }
-          await delay(DELAY_TIMES.LONG);
         } else {
-          // Not your tweet: close the menu so it doesn't block the next click
           closeMenu();
           await delay(DELAY_TIMES.SHORT);
-
           const unretweetButton = tweet.querySelector(SELECTORS.UNRETWEET);
           if (unretweetButton) {
+            attempted = true;
             unretweetButton.click();
             const confirm = await waitFor(SELECTORS.UNRETWEET_CONFIRM);
             if (confirm) {
               confirm.click();
-              deleted++;
-              console.log(`Unretweeted ${deleted}`);
+              await delay(1500);
+              success = !tweet.querySelector(SELECTORS.UNRETWEET) && !isRateLimited();
             }
-            await delay(DELAY_TIMES.LONG);
           }
         }
 
-        // Back off when X shows an error toast
-        const toast = document.querySelector(SELECTORS.TOAST);
-        if (toast && /wrong|limit|try again/i.test(toast.textContent)) {
-          console.warn('Rate limited — pausing 5 minutes');
-          await delay(DELAY_TIMES.RATE_LIMIT);
+        if (!attempted) continue;
+
+        if (!success || isRateLimited()) {
+          await handleRateLimit(button);
+          break;   // re-scan the page after the pause
         }
+
+        deleted++;
+        backoff = DELAY_TIMES.BACKOFF_START;   // reset after a success
+        console.log(`Removed ${deleted}`);
+
+        if (deleted % BATCH_SIZE === 0) {
+          console.log(`Batch of ${BATCH_SIZE} done — resting ${minutes(DELAY_TIMES.BATCH_PAUSE)} min`);
+          await delay(DELAY_TIMES.BATCH_PAUSE);
+        }
+
+        await randomDelay();
       } catch (error) {
         console.error('An error occurred:', error);
         closeMenu();
