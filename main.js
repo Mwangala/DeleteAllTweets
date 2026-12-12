@@ -16,10 +16,10 @@ const DELAY_TIMES = {
   SCROLL: 3000,
   BACKOFF_START: 15 * 60 * 1000,  // first rate-limit pause: 15 min
   BACKOFF_MAX: 60 * 60 * 1000,    // longest pause: 60 min
-  BATCH_PAUSE: 15 * 60 * 1000     // planned pause after each batch
+  BATCH_PAUSE: 5 * 60 * 1000     // planned pause after each batch
 };
 
-const BATCH_SIZE = 150;             // take a break after this many deletions
+const BATCH_SIZE = 200;             // take a break after this many deletions
 const KEEP_IF_RETWEETS_OVER = 20;   // keep your tweets with MORE than this many reposts
 const KEEP_MY_RETWEETS = false;     // true = also keep your retweets of popular tweets
 const DRY_RUN = false;              // true = only log what would happen, delete nothing
